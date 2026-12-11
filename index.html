@@ -2207,37 +2207,154 @@ async function applyRemoteChange() {
   }
 }
 
+// ── LIVE SYNC: deltas, not full reloads ──────────────────────────────────────
+// The meta document used to act as a "something changed" ping: any save by
+// anybody made every other device re-read all 26 collections — roughly 8,000
+// documents for one edited invoice. That came to about 40 million reads a month.
+//
+// Firestore can push just the documents that changed. A listener per collection
+// costs one read per document when it attaches, then one read per document that
+// actually changes afterwards.
+//
+// Every protection the bulk merge had is kept, applied one document at a time:
+// the stray guard, the field-level merge that stops a blank remote value wiping
+// a real local one, and the journal holding on to its approval.
+
+let _fbApplyTimer = null, _fbDirty = false, _fbDeltaCount = 0;
+let _fbRetry = 0, _fbRetryTimer = null;
+
+// One render for a burst of changes rather than one per document.
+function fbScheduleApply() {
+  if(_fbApplyTimer) clearTimeout(_fbApplyTimer);
+  _fbApplyTimer = setTimeout(() => {
+    _fbApplyTimer = null;
+    if(!_fbDirty) { fbSetStatus('synced'); return; }
+    _fbDirty = false;
+    const n = _fbDeltaCount; _fbDeltaCount = 0;
+    if(typeof recomputeBalances === 'function') recomputeBalances();
+    lsScheduleWrite();
+    if(typeof render === 'function') render();
+    fbSetStatus('synced');
+    if(n && Date.now() - _fbLastToastAt > 30000) {
+      _fbLastToastAt = Date.now();
+      showFbToast(`Updated — ${n} change(s) from another device`);
+    }
+    try { checkIntegrity(true); } catch(e) {}
+  }, 700);
+}
+
+// Applies ONE changed document. Returns 1 when state actually changed.
+function fbApplyDocChange(key, change) {
+  const docId = change.doc.id;
+  if(!Array.isArray(state[key])) state[key] = [];
+  const arr = state[key];
+  const hashKey = key + '/' + docId;
+
+  if(change.type === 'removed') {
+    const raw = change.doc.data() || {};
+    const rid = raw.id != null ? String(raw.id) : docId;
+    const at = arr.findIndex(r => r && String(r.id) === rid);
+    delete _fbDocHash[hashKey];
+    if(at >= 0) { arr.splice(at, 1); return 1; }
+    return 0;
+  }
+
+  const { _t, ...rec } = change.doc.data() || {};
+  if(rec.id == null) rec.id = docId;
+
+  // The cloud must never drop a record into the wrong array
+  if(typeof _wrongArray === 'function' && _wrongArray(key, rec)) {
+    window._mergeRejected = (window._mergeRejected || 0) + 1;
+    if(typeof scheduleStrayPurge === 'function') scheduleStrayPurge();
+    return 0;
+  }
+
+  const h  = stableStr(rec);
+  const at = arr.findIndex(r => r && String(r.id) === String(rec.id));
+  // We already hold exactly this. Covers our own write echoing back off the
+  // server, and the first snapshot repeating what the startup load just read —
+  // which is why no timer-based echo suppression is needed any more.
+  if(_fbDocHash[hashKey] === h && at >= 0) return 0;
+
+  let next = rec;
+  if(at >= 0) {
+    const local = arr[at];
+    next = { ...local, ...rec };
+    // A blank remote value never overwrites a real local one
+    Object.keys(local).forEach(f => {
+      const rv = rec[f], lv = local[f];
+      if((rv === undefined || rv === null || rv === '') &&
+         lv !== undefined && lv !== null && lv !== '') next[f] = lv;
+    });
+    // An approval made on this device is never lost to an older remote copy
+    if(key === 'journal') {
+      if(local.approved)  Object.assign(next, { approved:true, approvedBy:local.approvedBy, approvedAt:local.approvedAt });
+      if(local.cancelled) Object.assign(next, { cancelled:true, cancelReason:local.cancelReason, cancelledBy:local.cancelledBy, cancelledAt:local.cancelledAt });
+    }
+    arr[at] = next;
+  } else {
+    arr.push(next);
+  }
+  _fbDocHash[hashKey] = h;
+  return 1;
+}
+
 function fbListen() {
-  if(!db||_fbListening) return;
+  if(!db || _fbListening) return;
   _fbListening = true;
-  _fbUnsubscribers.forEach(fn=>fn());
+  _fbUnsubscribers.forEach(fn => { try { fn(); } catch(e) {} });
   _fbUnsubscribers = [];
-  const unsub = db.doc(FB_META).onSnapshot(doc=>{
-    if(!doc.exists||!doc.data()) return;
-    const rid = doc.data().deviceId, rt = doc.data().updatedAt||0;
 
-    // Our own write coming back — just confirm the status
-    if(rid===FB_DEVICE_ID) { _fbLastWriteTime=rt; fbSetStatus('synced'); return; }
+  // Reconnecting re-attaches all 26 listeners, and attaching bills a read for
+  // every document. A fixed 5-second retry against a persistent error (bad
+  // rules, say) would therefore re-read the whole database twelve times a
+  // minute, which is worse than the problem this change fixes. So: one retry
+  // at a time, backing off, and it gives up rather than loop for ever.
+  const onErr = (what, err) => {
+    console.error(`Firebase listener error (${what}):`, err);
+    if(_fbRetryTimer) return;              // a retry is already scheduled
+    _fbListening = false;
+    if(_fbRetry >= 6) {
+      console.error('Live sync stopped after repeated errors. Press Sync to refresh by hand.');
+      fbSetStatus('error', 'Live sync stopped — press Sync');
+      return;
+    }
+    const wait = Math.min(300000, 5000 * Math.pow(2, _fbRetry++));   // 5s, 10s, 20s … 5min
+    console.warn(`Reconnecting live sync in ${Math.round(wait/1000)}s (attempt ${_fbRetry}).`);
+    _fbRetryTimer = setTimeout(() => { _fbRetryTimer = null; _fbListening = false; fbListen(); }, wait);
+  };
 
-    // Ignore anything older than what we have already applied
-    if(rt <= _fbLastAppliedAt || (_fbLastWriteTime && rt < _fbLastWriteTime)) return;
-
-    // Ignore the echo of our own save for a few seconds. Another tab on this
-    // machine has a different device id, so without this two tabs bounce
-    // updates off each other and reload everything on every keystroke.
-    if(Date.now() - _fbLastWriteTime < 4000) return;
-
-    // Coalesce bursts: a device saving several records in a row produces
-    // several meta writes, which should cause ONE refresh, not several.
-    _fbPendingRemote = Math.max(_fbPendingRemote, rt);
-    if(_fbRemoteTimer) clearTimeout(_fbRemoteTimer);
-    _fbRemoteTimer = setTimeout(applyRemoteChange, 2500);
-  }, err=>{
-    _fbListening=false;
-    console.error('Firebase listener error:', err);
-    setTimeout(()=>{_fbListening=false;fbListen();},5000);
+  FB_COLLECTIONS.forEach(key => {
+    const unsub = db.collection(colPath(key)).onSnapshot(snap => {
+      _fbRetry = 0;                        // data is flowing again
+      let n = 0;
+      snap.docChanges().forEach(ch => {
+        try { n += fbApplyDocChange(key, ch); }
+        catch(e) { console.warn(`sync ${key}:`, e.message); }
+      });
+      if(n) { _fbDirty = true; _fbDeltaCount += n; }
+      fbScheduleApply();
+    }, err => onErr(key, err));
+    _fbUnsubscribers.push(unsub);
   });
-  _fbUnsubscribers.push(unsub);
+
+  // The meta document still carries settings, branches and the audit log, which
+  // live outside the collections. It no longer triggers a reload of everything.
+  // 'page' is deliberately skipped: it is which tab this device is looking at,
+  // and taking it from another device would navigate the user away mid-task.
+  const unsubMeta = db.doc(FB_META).onSnapshot(doc => {
+    if(!doc.exists || !doc.data()) return;
+    const md = doc.data();
+    if(md.deviceId === FB_DEVICE_ID) { _fbLastWriteTime = md.updatedAt || 0; fbSetStatus('synced'); return; }
+    let changed = 0;
+    FB_META_KEYS.forEach(k => {
+      if(k === 'page' || md[k] === undefined) return;
+      if(stableStr(md[k]) === stableStr(state[k])) return;
+      state[k] = md[k]; changed++;
+    });
+    if(changed) { _fbDirty = true; fbScheduleApply(); }
+  }, err => onErr('meta', err));
+  _fbUnsubscribers.push(unsubMeta);
 }
 
 async function fbForceRefresh() {
@@ -19291,8 +19408,8 @@ window.onerror = function(msg, src, line, col, err) {
 window.addEventListener('unhandledrejection', function(e) {
   console.error('Unhandled promise rejection:', e.reason);
 });
-const APP_VERSION = '1.8.1';
-const APP_BUILD   = '20261114-1240';   // bump on every deploy so devices can be checked
+const APP_VERSION = '1.9.0';
+const APP_BUILD   = '20261211-2210';   // bump on every deploy so devices can be checked
 console.log('%cPharmaHub ' + APP_VERSION + ' (build ' + APP_BUILD + ')', 'color:#1a3a8f;font-weight:bold');
 
 // URLs are persisted in localStorage — set them ONCE via the Updates button
